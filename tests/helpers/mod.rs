@@ -177,12 +177,20 @@ pub fn contents_diff_reproduces_state_from(
     input: &[u8],
     prev_input: &[u8],
 ) -> bool {
-    let mut parser = vt100::Parser::default();
-    parser.process(prev_input);
-    let prev_screen = parser.screen().clone();
-    parser.process(input);
+    let prev_screen = {
+        let mut parser = vt100::Parser::default();
+        parser.process(prev_input);
+        parser.screen().clone()
+    };
 
-    contents_diff_reproduces_state_from_screens(&prev_screen, parser.screen())
+    let current_screen = {
+        let mut parser = vt100::Parser::default();
+        parser.process(prev_input);
+        parser.process(input);
+        parser.screen().clone()
+    };
+
+    contents_diff_reproduces_state_from_screens(&prev_screen, &current_screen)
 }
 
 pub fn contents_diff_reproduces_state_from_screens(
@@ -341,4 +349,88 @@ pub fn unhex(s: &[u8]) -> Vec<u8> {
         }
     }
     ret
+}
+
+/// Shell emulation harness for testing OSC 133 shell integration.
+/// Provides convenience methods to avoid hardcoding OSC sequences in tests.
+#[allow(dead_code)]
+pub struct ShellHarness<'a> {
+    parser: &'a mut vt100::Parser,
+    command_counter: u32,
+}
+
+#[allow(dead_code)]
+impl<'a> ShellHarness<'a> {
+    /// Create a new shell harness wrapping a VT100 parser.
+    pub fn new(parser: &'a mut vt100::Parser) -> Self {
+        Self {
+            parser,
+            command_counter: 0,
+        }
+    }
+
+    /// Display a prompt and wait for command input.
+    pub fn show_prompt(&mut self, prompt: &str) {
+        self.parser.process(b"\x1b]133;A\x07"); // Prompt start
+        self.parser.process(prompt.as_bytes());
+        self.parser.process(b"\x1b]133;B\x07"); // Prompt end
+    }
+
+    /// Enter a command and begin execution.
+    /// This combines command input with execution start.
+    pub fn enter_command(&mut self, command: &str) {
+        self.parser.process(command.as_bytes());
+        self.parser.process(b"\r\n");
+        self.parser.process(b"\x1b]133;C\x07"); // Command execution start
+        self.command_counter += 1;
+    }
+
+    /// Add command output.
+    pub fn add_output(&mut self, output: &str) {
+        self.parser.process(output.as_bytes());
+    }
+
+    /// Add command output with automatic newline.
+    pub fn add_output_line(&mut self, output: &str) {
+        self.parser.process(output.as_bytes());
+        self.parser.process(b"\r\n");
+    }
+
+    /// End command execution with optional exit code.
+    /// Emits OSC 133;D (command end).
+    pub fn end_command(&mut self, exit_code: Option<i32>) {
+        if let Some(code) = exit_code {
+            self.parser
+                .process(format!("\x1b]133;D;{}\x07", code).as_bytes());
+        } else {
+            self.parser.process(b"\x1b]133;D\x07");
+        }
+    }
+
+    /// Complete command cycle: show prompt, input command, execute, and end.
+    /// This is a convenience method for simple command testing.
+    pub fn run_command(
+        &mut self,
+        prompt: &str,
+        command: &str,
+        output: &str,
+        exit_code: Option<i32>,
+    ) {
+        self.show_prompt(prompt);
+        self.enter_command(command);
+        if !output.is_empty() {
+            self.add_output(output);
+        }
+        self.end_command(exit_code);
+    }
+
+    /// Access the underlying parser mutably.
+    pub fn parser_mut(&mut self) -> &mut vt100::Parser {
+        self.parser
+    }
+
+    /// Access the screen.
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
 }

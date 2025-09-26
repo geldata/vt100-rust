@@ -1,3 +1,5 @@
+use crate::grid::AbsolutePos;
+use crate::history::CommandHistory;
 use crate::term::BufWrite as _;
 use unicode_width::UnicodeWidthChar as _;
 
@@ -56,6 +58,13 @@ pub struct Screen {
     grid: crate::grid::Grid,
     alternate_grid: crate::grid::Grid,
 
+    // OSC 133 shell integration state
+    command_history: std::collections::VecDeque<CommandHistory>,
+    command_counter: u64,
+    command_history_limit: usize,
+    current_command_input_start: Option<AbsolutePos>,
+    discarded_history: usize,
+
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
 
@@ -68,16 +77,21 @@ impl Screen {
     pub(crate) fn new(
         size: crate::grid::Size,
         scrollback_len: usize,
+        history_size: usize,
     ) -> Self {
         let mut grid = crate::grid::Grid::new(size, scrollback_len);
         grid.allocate_rows();
+
         Self {
             grid,
             alternate_grid: crate::grid::Grid::new(size, 0),
-
+            command_history: std::collections::VecDeque::new(),
+            command_counter: 0,
+            command_history_limit: history_size,
+            discarded_history: 0,
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
-
+            current_command_input_start: None,
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
@@ -157,6 +171,67 @@ impl Screen {
         })
     }
 
+    fn rows_contents_between<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a crate::row::Row>,
+        start_row: usize,
+        start_col: u16,
+        end_row: usize,
+        end_col: u16,
+    ) -> String {
+        match start_row.cmp(&end_row) {
+            std::cmp::Ordering::Less => {
+                let (_, cols) = self.size();
+                let mut contents = String::new();
+                for (i, row) in rows
+                    .enumerate()
+                    .skip(start_row)
+                    .take(end_row - start_row + 1)
+                {
+                    if i == start_row {
+                        row.write_contents(
+                            &mut contents,
+                            start_col,
+                            cols - start_col,
+                            false,
+                        );
+                        if !row.wrapped() {
+                            contents.push('\n');
+                        }
+                    } else if i == end_row {
+                        row.write_contents(&mut contents, 0, end_col, false);
+                    } else {
+                        row.write_contents(&mut contents, 0, cols, false);
+                        if !row.wrapped() {
+                            contents.push('\n');
+                        }
+                    }
+                }
+                contents
+            }
+            std::cmp::Ordering::Equal => {
+                if start_col < end_col {
+                    rows.into_iter().nth(start_row).map_or(
+                        String::new(),
+                        |row| {
+                            let mut contents = String::new();
+                            row.write_contents(
+                                &mut contents,
+                                start_col,
+                                end_col - start_col,
+                                false,
+                            );
+                            contents
+                        },
+                    )
+                } else {
+                    String::new()
+                }
+            }
+            std::cmp::Ordering::Greater => String::new(),
+        }
+    }
+
     /// Returns the text contents of the terminal logically between two cells.
     /// This will include the remainder of the starting row after `start_col`,
     /// followed by the entire contents of the rows between `start_row` and
@@ -171,49 +246,48 @@ impl Screen {
         end_row: u16,
         end_col: u16,
     ) -> String {
-        match start_row.cmp(&end_row) {
-            std::cmp::Ordering::Less => {
-                let (_, cols) = self.size();
-                let mut contents = String::new();
-                for (i, row) in self
-                    .grid()
-                    .visible_rows()
-                    .enumerate()
-                    .skip(usize::from(start_row))
-                    .take(usize::from(end_row) - usize::from(start_row) + 1)
-                {
-                    if i == usize::from(start_row) {
-                        row.write_contents(
-                            &mut contents,
-                            start_col,
-                            cols - start_col,
-                            false,
-                        );
-                        if !row.wrapped() {
-                            contents.push('\n');
-                        }
-                    } else if i == usize::from(end_row) {
-                        row.write_contents(&mut contents, 0, end_col, false);
-                    } else {
-                        row.write_contents(&mut contents, 0, cols, false);
-                        if !row.wrapped() {
-                            contents.push('\n');
-                        }
-                    }
-                }
-                contents
-            }
-            std::cmp::Ordering::Equal => {
-                if start_col < end_col {
-                    self.rows(start_col, end_col - start_col)
-                        .nth(usize::from(start_row))
-                        .unwrap_or_default()
+        self.rows_contents_between(
+            self.grid().visible_rows(),
+            usize::from(start_row),
+            start_col,
+            usize::from(end_row),
+            end_col,
+        )
+    }
+
+    /// Extract content between two absolute positions
+    #[must_use]
+    fn contents_between_absolute(
+        &self,
+        start: &AbsolutePos,
+        end: &AbsolutePos,
+    ) -> String {
+        let grid = self.grid();
+        let grid_size = grid.size();
+        let grid_cols = grid_size.cols;
+        let last_col = grid_cols - 1;
+
+        let start = grid.adjust_pos_to_available_rows(start);
+        let end = {
+            let end = grid.adjust_pos_to_available_rows(end);
+            if end.col == 0 {
+                if end.row > 0 {
+                    AbsolutePos::new(end.row - 1, last_col)
                 } else {
-                    String::new()
+                    AbsolutePos::new(0, 0)
                 }
+            } else {
+                AbsolutePos::new(end.row, end.col - 1)
             }
-            std::cmp::Ordering::Greater => String::new(),
-        }
+        };
+
+        self.rows_contents_between(
+            grid.available_rows(),
+            start.row,
+            start.col,
+            end.row,
+            end.col,
+        )
     }
 
     /// Return escape codes sufficient to reproduce the entire contents of the
@@ -996,7 +1070,11 @@ impl Screen {
 
     // ESC c
     pub(crate) fn ris(&mut self) {
-        *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        *self = Self::new(
+            self.grid.size(),
+            self.grid.scrollback_len(),
+            self.command_history_limit,
+        );
     }
 
     // csi codes
@@ -1341,6 +1419,111 @@ impl Screen {
     // CSI r
     pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.grid_mut().set_scroll_region(top - 1, bottom - 1);
+    }
+
+    // OSC 133 Shell Integration Methods
+
+    /// Handle OSC 133;A - prompt start
+    pub(crate) fn osc133_prompt_start(&mut self, _metadata: &[&[u8]]) {
+        // Reset command input tracking
+        self.current_command_input_start = None;
+    }
+
+    /// Handle OSC 133;B - prompt end, command input start
+    pub(crate) fn osc133_prompt_end(&mut self, _metadata: &[&[u8]]) {
+        let abs_pos = self.grid().absolute_pos();
+        self.current_command_input_start = Some(abs_pos);
+    }
+
+    /// Handle OSC 133;C - command execution start
+    pub(crate) fn osc133_command_start(&mut self, _metadata: &[&[u8]]) {
+        let cur_pos = self.grid().absolute_pos();
+
+        self.command_counter += 1;
+
+        let cmd_input = self
+            .current_command_input_start
+            .as_ref()
+            .map_or(String::new(), |start| {
+                self.contents_between_absolute(start, &cur_pos)
+            });
+
+        let command = CommandHistory {
+            command_number: self.command_counter,
+            command: cmd_input,
+            exit_code: None,
+            output_start_pos: Some(cur_pos),
+            output_end_pos: None,
+            start_time: Some(std::time::SystemTime::now()),
+            end_time: None,
+        };
+
+        self.command_history.push_back(command);
+        if self.command_history.len() > self.command_history_limit {
+            self.command_history.pop_front();
+            self.discarded_history = self.discarded_history.saturating_add(1);
+        }
+    }
+
+    /// Handle OSC 133;D - command execution end
+    pub(crate) fn osc133_command_end(
+        &mut self,
+        exit_code: Option<i32>,
+        _metadata: &[&[u8]],
+    ) {
+        let pos = self.grid.absolute_pos();
+        if let Some(cmd) = self.command_history.back_mut() {
+            cmd.exit_code = exit_code;
+            cmd.output_end_pos = Some(pos);
+            cmd.end_time = Some(std::time::SystemTime::now());
+        }
+
+        self.current_command_input_start = None;
+    }
+
+    /// Get all command history as an iterator.
+    ///
+    /// Returns an iterator over all command history entries in chronological
+    /// order.
+    #[must_use]
+    pub fn command_history(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &CommandHistory> + '_ {
+        self.command_history.iter()
+    }
+
+    /// Get command history by absolute command number
+    #[must_use]
+    pub fn command_by_number(
+        &self,
+        command_number: usize,
+    ) -> Option<&CommandHistory> {
+        if command_number <= self.discarded_history {
+            None
+        } else {
+            self.command_history()
+                .nth(command_number - self.discarded_history - 1)
+        }
+    }
+
+    /// Clear command history
+    pub fn clear_command_history(&mut self) {
+        self.command_history.clear();
+        self.command_counter = 0;
+        self.discarded_history = 0;
+    }
+
+    /// Extract command output from the screen grid using precise execution boundaries
+    /// Extract the command output from the screen grid between execution start and end
+    /// This works with scrollback to get output even if it's no longer visible
+    #[must_use]
+    pub(crate) fn extract_command_output(
+        &self,
+        cmd: &CommandHistory,
+    ) -> Option<String> {
+        let exec_start = &cmd.output_start_pos?;
+        let end = &cmd.output_end_pos?;
+        Some(self.contents_between_absolute(exec_start, end))
     }
 }
 

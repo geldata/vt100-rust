@@ -13,6 +13,9 @@ pub struct Grid {
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    /// Number of rows discarded from scrollback
+    /// (i.e scrolled past scrollback limit)
+    scrollback_discarded: usize,
 }
 
 impl Grid {
@@ -29,6 +32,7 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            scrollback_discarded: 0,
         }
     }
 
@@ -113,6 +117,14 @@ impl Grid {
         self.col_clamp();
     }
 
+    pub fn absolute_pos(&self) -> AbsolutePos {
+        let abs_row = self
+            .scrollback_discarded
+            .saturating_add(self.scrollback.len())
+            .saturating_add(usize::from(self.pos.row));
+        AbsolutePos::new(abs_row, self.pos.col)
+    }
+
     pub fn save_cursor(&mut self) {
         self.saved_pos = self.pos;
         self.saved_origin_mode = self.origin_mode;
@@ -172,6 +184,18 @@ impl Grid {
         self.drawing_row_mut(self.pos.row)
             // we assume self.pos.row is always valid
             .unwrap()
+    }
+
+    /// Rows in scrollback buffer
+    pub fn scrollback_rows(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &crate::row::Row> {
+        self.scrollback.iter()
+    }
+
+    /// All available rows
+    pub fn available_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback_rows().chain(self.drawing_rows())
     }
 
     pub fn visible_cell(&self, pos: Pos) -> Option<&crate::Cell> {
@@ -567,6 +591,8 @@ impl Grid {
                 self.scrollback.push_back(removed);
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
+                    self.scrollback_discarded =
+                        self.scrollback_discarded.saturating_add(1);
                 }
                 if self.scrollback_offset > 0 {
                     self.scrollback_offset =
@@ -597,6 +623,24 @@ impl Grid {
         }
         self.pos.row = self.scroll_top;
         self.pos.col = 0;
+    }
+
+    pub fn adjust_pos_to_available_rows(
+        &self,
+        pos: &AbsolutePos,
+    ) -> AbsolutePos {
+        let rows_discarded = self.scrollback_discarded;
+        if rows_discarded == 0 {
+            *pos
+        } else {
+            let adjusted_row = pos.row.saturating_sub(rows_discarded);
+            let adjusted_col = if pos.row >= rows_discarded {
+                pos.col
+            } else {
+                0
+            };
+            AbsolutePos::new(adjusted_row, adjusted_col)
+        }
     }
 
     fn in_scroll_region(&self) -> bool {
@@ -735,8 +779,44 @@ pub struct Size {
     pub cols: u16,
 }
 
+/// Represents a position in the terminal grid with row and column coordinates.
+/// with (0, 0) origin at top left corner of the terminal screen.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Pos {
+    /// Row coordinate (0-based)
     pub row: u16,
+    /// Column coordinate (0-based)
     pub col: u16,
+}
+
+/// Absolute position within a virtual grid representing
+/// all terminal output, including one scrolled past scrollback limits,
+/// (0, 0) represents the first character ever output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsolutePos {
+    /// Absolute row number (0-based)
+    pub row: usize,
+    /// Column coordinate (0-based)
+    pub col: u16,
+}
+
+impl AbsolutePos {
+    #[must_use]
+    pub const fn new(row: usize, col: u16) -> Self {
+        Self { row, col }
+    }
+}
+
+impl PartialOrd for AbsolutePos {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AbsolutePos {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.row
+            .cmp(&other.row)
+            .then_with(|| self.col.cmp(&other.col))
+    }
 }

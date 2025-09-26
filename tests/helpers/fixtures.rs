@@ -88,7 +88,8 @@ impl FixtureScreen {
 
     #[allow(dead_code)]
     pub fn from_screen(screen: &vt100::Screen) -> Self {
-        let empty_screen = vt100::Parser::default().screen().clone();
+        let binding = vt100::Parser::default();
+        let empty_screen = binding.screen().clone();
         let empty_cell = empty_screen.cell(0, 0).unwrap();
         let mut cells = std::collections::BTreeMap::new();
         let (rows, cols) = screen.size();

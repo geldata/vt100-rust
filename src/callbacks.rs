@@ -64,6 +64,47 @@ pub trait Callbacks {
     /// This callback is called when the terminal receives a OSC sequence
     /// (`\e]`) which is otherwise not implemented.
     fn unhandled_osc(&mut self, _: &mut crate::Screen, _params: &[&[u8]]) {}
+    /// This callback is called when OSC 133;A is received (prompt start).
+    /// The `metadata` parameter contains any additional parameters after the
+    /// sequence type (e.g., for `133;A;events=1`, metadata would be `[b"events=1"]`).
+    fn osc133_prompt_start(
+        &mut self,
+        _: &mut crate::Screen,
+        _metadata: &[&[u8]],
+    ) {
+    }
+    /// This callback is called when OSC 133;B is received (prompt end,
+    /// command input start).
+    /// The `metadata` parameter contains any additional parameters after the
+    /// sequence type.
+    fn osc133_prompt_end(
+        &mut self,
+        _: &mut crate::Screen,
+        _metadata: &[&[u8]],
+    ) {
+    }
+    /// This callback is called when OSC 133;C is received (command
+    /// execution start).
+    /// The `metadata` parameter contains any additional parameters after the
+    /// sequence type.
+    fn osc133_command_start(
+        &mut self,
+        _: &mut crate::Screen,
+        _metadata: &[&[u8]],
+    ) {
+    }
+    /// This callback is called when OSC 133;D is received (command
+    /// execution end).
+    /// The `exit_code` parameter is parsed from the first metadata parameter
+    /// if it's a valid integer. Additional metadata parameters are passed
+    /// in the `metadata` parameter.
+    fn osc133_command_end(
+        &mut self,
+        _: &mut crate::Screen,
+        _exit_code: Option<i32>,
+        _metadata: &[&[u8]],
+    ) {
+    }
 }
 
 impl Callbacks for () {}

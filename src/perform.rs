@@ -7,23 +7,21 @@ pub struct WrappedScreen<CB: crate::callbacks::Callbacks = ()> {
     pub callbacks: CB,
 }
 
-impl WrappedScreen<()> {
-    pub fn new(rows: u16, cols: u16, scrollback_len: usize) -> Self {
-        Self::new_with_callbacks(rows, cols, scrollback_len, ())
-    }
-}
+impl WrappedScreen<()> {}
 
 impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
-    pub fn new_with_callbacks(
+    pub fn new(
         rows: u16,
         cols: u16,
         scrollback_len: usize,
+        history_size: usize,
         callbacks: CB,
     ) -> Self {
         Self {
             screen: crate::screen::Screen::new(
                 crate::grid::Size { rows, cols },
                 scrollback_len,
+                history_size,
             ),
             callbacks,
         }
@@ -223,6 +221,50 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                             &mut self.screen,
                             ty,
                             data,
+                        );
+                    }
+                    _ => {
+                        self.callbacks
+                            .unhandled_osc(&mut self.screen, params);
+                    }
+                }
+            }
+            // OSC 133 - Shell Integration sequences
+            params if params.len() >= 2 && params[0] == b"133" => {
+                match params[1] {
+                    b"A" => {
+                        let metadata = &params[2..];
+                        self.screen.osc133_prompt_start(metadata);
+                        self.callbacks
+                            .osc133_prompt_start(&mut self.screen, metadata);
+                    }
+                    b"B" => {
+                        let metadata = &params[2..];
+                        self.screen.osc133_prompt_end(metadata);
+                        self.callbacks
+                            .osc133_prompt_end(&mut self.screen, metadata);
+                    }
+                    b"C" => {
+                        let metadata = &params[2..];
+                        self.screen.osc133_command_start(metadata);
+                        self.callbacks
+                            .osc133_command_start(&mut self.screen, metadata);
+                    }
+                    b"D" => {
+                        let (exit_code, metadata) = if params.len() >= 3 {
+                            // Try to parse the first metadata parameter as exit code
+                            let exit_code = std::str::from_utf8(params[2])
+                                .ok()
+                                .and_then(|s| s.parse::<i32>().ok());
+                            (exit_code, &params[3..])
+                        } else {
+                            (None, &params[2..])
+                        };
+                        self.screen.osc133_command_end(exit_code, metadata);
+                        self.callbacks.osc133_command_end(
+                            &mut self.screen,
+                            exit_code,
+                            metadata,
                         );
                     }
                     _ => {
